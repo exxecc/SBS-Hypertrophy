@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { LIFTS, PLAN, DAYS } from './data.js'
 
 const KEY = 'sbs21'
+const DELOAD = [7, 14, 21]
 const SQUAT = 'Front Squat,Paused Squat,High Bar Squat,Beltless Squat,Wider Stance Squat,Narrower Stance Squat,Box Squat,Pin Squat,Half Squat,Good Morning,Squat With Slow Eccentric,Leg Press,Hack Squat,Bulgarian Split Squat,Lunges'
 const BENCH = 'Close Grip Bench,Long Pause Bench,Spoto Press,Incline Press,Wider Grip Bench,Board Press,Pin Press,Slingshot Bench,Bench With Feet Up,Bench With Slow Eccentric,DB Bench'
 // Auxiliary slots and their choices, copied from the spreadsheet's dropdowns.
@@ -53,9 +54,9 @@ const load = () => {
 function trainingMax(s, lift, week) {
   let tm = Number(s.maxes[lift]) || 0
   for (let w = 1; w <= week; w++) {
-    const single = Number(s.logs[`${w}|${lift}`]?.single)
+    const single = DELOAD.includes(w) ? 0 : Number(s.logs[`${w}|${lift}`]?.single)
     if (single) { tm = single / LIFTS[lift].pct; continue }
-    if (w === 1) continue
+    if (w === 1 || DELOAD.includes(w - 1)) continue
     const reps = s.logs[`${w - 1}|${lift}`]?.reps
     if (reps === undefined || reps === '') continue
     const prev = PLAN[lift][w - 2]
@@ -77,6 +78,19 @@ export default function App() {
   const [tab, setTab] = useState('Train')
   const [open, setOpen] = useState({})
   const [editing, setEditing] = useState(null)
+  const [armed, setArmed] = useState(false)
+  useEffect(() => {
+    if (!armed) return
+    const id = setTimeout(() => setArmed(false), 4000)
+    return () => clearTimeout(id)
+  }, [armed])
+  const resetProgress = () => {
+    if (!armed) return setArmed(true)
+    set({ logs: {}, notes: {}, week: 1, day: 0 })
+    setOpen({})
+    setEditing(null)
+    setArmed(false)
+  }
   useEffect(() => {
     try { localStorage.setItem(KEY, JSON.stringify(s)) } catch { /* storage unavailable */ }
   }, [s])
@@ -162,6 +176,13 @@ export default function App() {
             ))}
           </section>
           <section>
+            <h2>Reset progress</h2>
+            <p><small>Clears completed sets, reps, singles and notes. Your setup stays.</small></p>
+            <button className={armed ? 'on' : ''} onClick={resetProgress}>
+              {armed ? 'Press again to reset' : 'Reset progress'}
+            </button>
+          </section>
+          <section>
             <h2>Backup and restore</h2>
             <button onClick={backup}>Download backup</button>
             <label>Restore from file<input type="file" accept=".json" onChange={restore} /></label>
@@ -182,8 +203,12 @@ export default function App() {
             const entry = s.logs[key] || {}
             const done = entry.done || Array(sets).fill(liftDone(s, s.week, lift))
             const complete = liftDone(s, s.week, lift)
-            const collapsed = complete && entry.reps && editing !== key && !open[key]
-            const volume = entry.reps ? weight * (reps * (sets - 1) + Number(entry.reps)) : 0
+            const deload = DELOAD.includes(s.week)
+            const finished = complete && (deload || Boolean(entry.reps))
+            const collapsed = finished && editing !== key && !open[key]
+            const volume = deload
+              ? (complete ? weight * reps * sets : 0)
+              : entry.reps ? weight * (reps * (sets - 1) + Number(entry.reps)) : 0
             const name = nameOf(s, lift)
             const toggle = (i) => {
               log(lift, 'done', Array.from({ length: sets }, (_, j) => (j === i ? !done[j] : Boolean(done[j]))))
@@ -194,16 +219,16 @@ export default function App() {
                 onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setEditing(null) }}>
                 <div className="row" style={{ justifyContent: 'space-between' }}>
                   <h2>{complete ? '✓ ' : ''}{name}</h2>
-                  {complete && entry.reps && (
+                  {finished && (
                     <button onClick={() => setOpen({ ...open, [key]: collapsed })}>{collapsed ? 'Show' : 'Hide'}</button>
                   )}
                 </div>
                 {collapsed ? (
-                  <small>{weight} {s.unit}, {sets} sets done, {entry.reps} reps on the last</small>
+                  <small>{weight} {s.unit}, {sets} sets done{deload ? ' (deload)' : `, ${entry.reps} reps on the last`}</small>
                 ) : (
                   <>
                     <div className="weight">{weight} {s.unit}</div>
-                    <div>{sets} sets of {reps}, aiming for {target} on the last set</div>
+                    <div>{deload ? `Deload: ${sets} sets of ${reps}` : `${sets} sets of ${reps}, aiming for ${target} on the last set`}</div>
                     <small>Training max {Math.round(tm * 10) / 10} {s.unit}, {Math.round(intensity * 1000) / 10}%</small>
                     {!NO_PLATES.includes(name) && (
                       <div className="row"><small>Each side</small>
@@ -218,16 +243,18 @@ export default function App() {
                         </button>
                       ))}
                     </div>
-                    <div className="row">
-                      {[['reps', 'Last-set reps'], ['single', 'Single @8 (optional)']].map(([f, text]) => (
-                        <label key={f}>{text}
-                          <input type="number" inputMode="decimal" value={entry[f] ?? ''}
-                            onFocus={() => setEditing(key)}
-                            onChange={(e) => log(lift, f, e.target.value)} />
-                        </label>
-                      ))}
-                    </div>
-                    {complete && !entry.reps && <small>Enter your last-set reps to finish this lift.</small>}
+                    {!deload && (
+                      <div className="row">
+                        {[['reps', 'Last-set reps'], ['single', 'Single @8 (optional)']].map(([f, text]) => (
+                          <label key={f}>{text}
+                            <input type="number" inputMode="decimal" value={entry[f] ?? ''}
+                              onFocus={() => setEditing(key)}
+                              onChange={(e) => log(lift, f, e.target.value)} />
+                          </label>
+                        ))}
+                      </div>
+                    )}
+                    {complete && !finished && <small>Enter your last-set reps to finish this lift.</small>}
                     {volume > 0 && <small>Volume {volume.toLocaleString()} {s.unit}</small>}
                   </>
                 )}
