@@ -21,14 +21,23 @@ const UNITS = {
   kg: { bar: 20, rounding: 2.5, plates: [25, 20, 15, 10, 5, 2.5, 1.25] },
 }
 
-const nameOf = (s, lift) => s.names[lift] || lift
+// Added exercises use the auxiliary progression (all auxiliary slots share it).
+const AUX_PLAN = 'Leg Press'
+const planOf = (lift) => PLAN[lift] || PLAN[AUX_PLAN]
+const customOf = (s, id) => s.custom.find((c) => c.id === id)
+const nameOf = (s, lift) => customOf(s, lift)?.name || s.names[lift] || lift
+const dayList = (s, week, day) => [
+  ...DAYS[s.freq][day],
+  ...s.custom.filter((c) => week >= c.start && (c.end === null || week <= c.end)
+    && Math.min(c.day, DAYS[s.freq].length - 1) === day).map((c) => c.id),
+]
 const liftDone = (s, week, lift) => {
   const e = s.logs[`${week}|${lift}`]
   if (!e) return false
   if (!e.done) return Boolean(e.reps) // logged before set boxes existed
-  return e.done.slice(0, PLAN[lift][week - 1][3]).filter(Boolean).length === PLAN[lift][week - 1][3]
+  return e.done.slice(0, planOf(lift)[week - 1][3]).filter(Boolean).length === planOf(lift)[week - 1][3]
 }
-const dayDone = (s, week, day) => DAYS[s.freq][day].every((l) => liftDone(s, week, l))
+const dayDone = (s, week, day) => dayList(s, week, day).every((l) => liftDone(s, week, l))
 const weekDone = (s, week) => DAYS[s.freq].every((_, i) => dayDone(s, week, i))
 
 // Open on the latest week you've trained, or the next one if it is finished.
@@ -42,7 +51,7 @@ function resume(s) {
   return { ...s, week, day: Math.max(0, day) }
 }
 const fresh = () => ({
-  week: 1, freq: 4, day: 0, logs: {}, notes: {}, names: {}, unit: 'lb', rounding: 5,
+  week: 1, freq: 4, day: 0, logs: {}, notes: {}, names: {}, custom: [], unit: 'lb', rounding: 5,
   maxes: Object.fromEntries(Object.entries(LIFTS).map(([k, v]) => [k, v.max])),
 })
 const load = () => {
@@ -52,14 +61,16 @@ const load = () => {
 // Same rule as the spreadsheet: a single @8 resets the training max,
 // otherwise last week's final-set reps move it up or down.
 function trainingMax(s, lift, week) {
-  let tm = Number(s.maxes[lift]) || 0
-  for (let w = 1; w <= week; w++) {
+  const custom = customOf(s, lift)
+  const start = custom ? custom.start : 1
+  let tm = custom ? custom.weight / planOf(lift)[start - 1][0] : Number(s.maxes[lift]) || 0
+  for (let w = start; w <= week; w++) {
     const single = DELOAD.includes(w) ? 0 : Number(s.logs[`${w}|${lift}`]?.single)
-    if (single) { tm = single / LIFTS[lift].pct; continue }
-    if (w === 1 || DELOAD.includes(w - 1)) continue
+    if (single) { tm = single / (LIFTS[lift] || LIFTS[AUX_PLAN]).pct; continue }
+    if (w === start || DELOAD.includes(w - 1)) continue
     const reps = s.logs[`${w - 1}|${lift}`]?.reps
     if (reps === undefined || reps === '') continue
-    const prev = PLAN[lift][w - 2]
+    const prev = planOf(lift)[w - 2]
     const diff = Math.max(-2, Math.min(5, Number(reps) - prev[2]))
     tm *= 1 + prev[6 + diff]
   }
@@ -79,14 +90,16 @@ export default function App() {
   const [open, setOpen] = useState({})
   const [editing, setEditing] = useState(null)
   const [armed, setArmed] = useState(false)
+  const [draft, setDraft] = useState(null)
   useEffect(() => {
     if (!armed) return
     const id = setTimeout(() => setArmed(false), 4000)
     return () => clearTimeout(id)
   }, [armed])
   const resetProgress = () => {
-    if (!armed) return setArmed(true)
-    set({ logs: {}, notes: {}, week: 1, day: 0 })
+    if (armed !== 'reset') return setArmed('reset')
+    const custom = s.custom.filter((c) => c.end === null).map((c) => ({ ...c, start: 1 }))
+    set({ logs: {}, notes: {}, custom, week: 1, day: 0 })
     setOpen({})
     setEditing(null)
     setArmed(false)
@@ -102,6 +115,25 @@ export default function App() {
   const days = DAYS[s.freq]
   const day = Math.min(s.day, days.length - 1)
   const noteKey = `${s.week}|${s.freq}|${day}`
+
+  const addExercise = () => {
+    const custom = { id: `x${Date.now()}`, name: draft.name.trim(), weight: Number(draft.weight), day, start: s.week, end: null }
+    set({ custom: [...s.custom, custom] })
+    setDraft(null)
+  }
+  // Removes it from this week onward; earlier weeks keep it and their history.
+  const removeExercise = (id) => {
+    if (armed !== id) return setArmed(id)
+    setS((old) => ({
+      ...old,
+      custom: old.custom.map((c) => (c.id === id ? { ...c, end: old.week - 1 } : c)).filter((c) => c.end === null || c.end >= c.start),
+      logs: Object.fromEntries(Object.entries(old.logs).filter(([k]) => {
+        const [w, lift] = k.split('|')
+        return lift !== id || Number(w) < old.week
+      })),
+    }))
+    setArmed(false)
+  }
 
   const backup = () => {
     const a = document.createElement('a')
@@ -178,8 +210,8 @@ export default function App() {
           <section>
             <h2>Reset progress</h2>
             <p><small>Clears completed sets, reps, singles and notes. Your setup stays.</small></p>
-            <button className={armed ? 'on' : ''} onClick={resetProgress}>
-              {armed ? 'Press again to reset' : 'Reset progress'}
+            <button className={armed === 'reset' ? 'on' : ''} onClick={resetProgress}>
+              {armed === 'reset' ? 'Press again to reset' : 'Reset progress'}
             </button>
           </section>
           <section>
@@ -195,8 +227,8 @@ export default function App() {
               <button key={i} className={i === day ? 'on' : ''} onClick={() => set({ day: i })}>Day {i + 1}{dayDone(s, s.week, i) ? ' ✓' : ''}</button>
             ))}
           </div>
-          {days[day].map((lift) => {
-            const [intensity, reps, target, sets] = PLAN[lift][s.week - 1]
+          {dayList(s, s.week, day).map((lift) => {
+            const [intensity, reps, target, sets] = planOf(lift)[s.week - 1]
             const tm = trainingMax(s, lift, s.week)
             const weight = Math.round((tm * intensity) / s.rounding) * s.rounding
             const key = `${s.week}|${lift}`
@@ -219,6 +251,12 @@ export default function App() {
                 onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setEditing(null) }}>
                 <div className="row" style={{ justifyContent: 'space-between' }}>
                   <h2>{complete ? '✓ ' : ''}{name}</h2>
+                  {customOf(s, lift) && (
+                    <button aria-label={`Delete ${name}`} className={armed === lift ? 'on' : ''}
+                      style={{ marginLeft: 'auto' }} onClick={() => removeExercise(lift)}>
+                      {armed === lift ? 'Delete?' : '🗑'}
+                    </button>
+                  )}
                   {finished && (
                     <button onClick={() => setOpen({ ...open, [key]: collapsed })}>{collapsed ? 'Show' : 'Hide'}</button>
                   )}
@@ -230,7 +268,7 @@ export default function App() {
                     <div className="weight">{weight} {s.unit}</div>
                     <div>{deload ? `Deload: ${sets} sets of ${reps}` : `${sets} sets of ${reps}, aiming for ${target} on the last set`}</div>
                     <small>Training max {Math.round(tm * 10) / 10} {s.unit}, {Math.round(intensity * 1000) / 10}%</small>
-                    {!NO_PLATES.includes(name) && (
+                    {!customOf(s, lift) && !NO_PLATES.includes(name) && (
                       <div className="row"><small>Each side</small>
                         {plates(weight, UNITS[s.unit]).map((p, i) => <span className="plate" key={i}>{p}</span>)}
                       </div>
@@ -261,6 +299,24 @@ export default function App() {
               </section>
             )
           })}
+          {draft ? (
+            <section>
+              <h2>New exercise</h2>
+              <label>Name
+                <input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+              </label>
+              <label>Weight for week {s.week} ({s.unit})
+                <input type="number" inputMode="decimal" value={draft.weight}
+                  onChange={(e) => setDraft({ ...draft, weight: e.target.value })} />
+              </label>
+              <div className="row" style={{ marginTop: 10 }}>
+                <button className="on" disabled={!draft.name.trim() || !(Number(draft.weight) > 0)} onClick={addExercise}>Save exercise</button>
+                <button onClick={() => setDraft(null)}>Cancel</button>
+              </div>
+            </section>
+          ) : (
+            <button style={{ width: '100%', marginTop: 10 }} onClick={() => setDraft({ name: '', weight: '' })}>Add Exercise</button>
+          )}
           <section>
             <label>Accessories and notes
               <textarea rows="4" value={s.notes[noteKey] || ''}
